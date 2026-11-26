@@ -75,7 +75,7 @@ button{cursor:pointer;border:0}.ghost{padding:12px 14px;border:1px solid var(--l
    </div>
    <div class="source">As condições atuais são estimativas do modelo meteorológico. Para observações medidas em estações, consulte os dados oficiais do <a href="https://www.ipma.pt/" target="_blank" rel="noopener">IPMA</a>.</div></section>
    <section class="panel section"><div class="section-head"><h2>Fonte dos dados</h2><span class="sub">Transparência</span></div>
-    <div class="source"><b>IPMA</b> — avisos meteorológicos, previsão diária, localidades e informação oficial nacional.<br><br><b>Open-Meteo</b> — previsão horária, sensação térmica, humidade, pressão, vento e variáveis complementares. A disponibilidade e resolução variam conforme o local.<br><br>Esta aplicação é independente e não é uma aplicação oficial do IPMA.</div>
+    <div class="source"><b>IPMA</b> — avisos, previsão diária oficial (temperaturas e probabilidade de chuva nos próximos dias, combinadas com os modelos quando a localidade fica perto de uma cidade IPMA).<br><br><b>Open-Meteo</b> — mediana de 4 modelos (ECMWF, ICON/DWD, Météo-France e GFS) para temperaturas e chuva, nas coordenadas exatas da localidade, e ainda previsão horária, sensação térmica, humidade, pressão e vento.<br><br>Esta aplicação é independente e não é uma aplicação oficial do IPMA.</div>
    </section>
   </div>
  </div>
@@ -85,13 +85,24 @@ button{cursor:pointer;border:0}.ghost{padding:12px 14px;border:1px solid var(--l
 const IPMA='https://api.ipma.pt/open-data';
 const OM='https://api.open-meteo.com/v1/forecast';
 const GEO='https://geocoding-api.open-meteo.com/v1/search';
-let locations=[], selected=null, forecast=null, ipmaDaily=null, warnings=[], weatherTypes={}, favorites=JSON.parse(localStorage.getItem('meteoFavs')||'[]');
+// Vários modelos: a mediana é mais robusta do que confiar num só modelo.
+const MODELS=['ecmwf_ifs025','icon_seamless','meteofrance_seamless','gfs_seamless'];
+const IPMA_TEMP_KM=15, IPMA_PROB_KM=30; // até que distância a previsão da cidade IPMA é usada
+let locations=[], selected=null, forecast=null, ensemble=null, ipmaDaily=null, ipmaNear=null, warnings=[], weatherTypes={}, geoResults={}, favorites=[];
+try{favorites=JSON.parse(localStorage.getItem('meteoFavs')||'[]')}catch(e){}
 const $=id=>document.getElementById(id);
-const n=(v,d=0)=>Number.isFinite(Number(v))?Number(v):d;
-const fmt=(v)=>Math.round(v);
+const n=(v,d=0)=>v!==null&&v!==''&&Number.isFinite(Number(v))?Number(v):d;
+const fmt=(v)=>Number.isFinite(v)?Math.round(v):'--';
+function median(a){a=a.filter(Number.isFinite).sort((x,y)=>x-y);if(!a.length)return null;const m=a.length>>1;return a.length%2?a[m]:(a[m-1]+a[m])/2}
+function blend(obj,key,i){return median(MODELS.map(m=>obj?.[`${key}_${m}`]?.[i]))}
+function km(a,b){const R=6371,r=Math.PI/180,dLa=(b.lat-a.lat)*r,dLo=(b.lon-a.lon)*r;const x=Math.sin(dLa/2)**2+Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dLo/2)**2;return 2*R*Math.asin(Math.sqrt(x))}
+function nearestIpma(loc){let best=null,dist=Infinity;for(const c of locations){const k=km(loc,c);if(k<dist){dist=k;best=c}}return best?{city:best,dist}:null}
+function mmLabel(v,digits=1){return Number(v||0).toLocaleString('pt-PT',{minimumFractionDigits:digits,maximumFractionDigits:1})}
 function weather(code){if(code===0)return ['☀️','Céu limpo'];if([1,2].includes(code))return ['🌤️','Pouco nublado'];if(code===3)return ['☁️','Nublado'];if([45,48].includes(code))return ['🌫️','Nevoeiro'];if([51,53,55,56,57].includes(code))return ['🌦️','Chuvisco'];if([61,63,65,66,67,80,81,82].includes(code))return ['🌧️','Chuva'];if([71,73,75,77,85,86].includes(code))return ['🌨️','Neve'];if([95,96,99].includes(code))return ['⛈️','Trovoada'];return ['🌤️','Condições variáveis']}
 function dateLabel(s){return new Date(s+'T12:00:00').toLocaleDateString('pt-PT',{weekday:'long',day:'numeric',month:'short'})}
-function localTime(s){return s?new Date(s).toLocaleTimeString('pt-PT',{hour:'2-digit',minute:'2-digit'}):'--:--'}
+// As horas do Open-Meteo vêm na hora local do sítio (timezone=auto); mostra-as tal como vêm (correto também nos Açores).
+function localTime(s){return s?String(s).slice(11,16):'--:--'}
+function toUtcMs(s){return Date.parse(s+'Z')-(forecast?.utc_offset_seconds||0)*1000}
 function setError(msg){$('errorBox').innerHTML=msg?`<div class="error">${msg}</div>`:''}
 function getId(o){return o.globalIdLocal??o.idLocal??o.id??o.global_id_local}
 function getName(o){return o.local??o.nome??o.name??o.localidade??''}
@@ -106,59 +117,113 @@ async function init(){
   locations.sort((a,b)=>a.name.localeCompare(b.name,'pt'));
   populate(locations);
   let initial=locations.find(x=>x.name.toLowerCase()==='lisboa')||locations[0];
-  const saved=localStorage.getItem('meteoSelected');if(saved){let found=locations.find(x=>String(x.id)===saved);if(found)initial=found}
+  try{const saved=JSON.parse(localStorage.getItem('meteoSelectedLoc')||'null');if(saved&&Number.isFinite(saved.lat)&&Number.isFinite(saved.lon))initial=saved;else{const old=localStorage.getItem('meteoSelected');const found=old&&locations.find(x=>String(x.id)===old);if(found)initial=found}}catch(e){}
   await selectLocation(initial);
  }catch(e){setError('Não foi possível carregar a lista de localidades do IPMA. Verifique a ligação à internet e tente atualizar a página. ('+e.message+')');}
 }
-function populate(list){$('locationSelect').innerHTML=list.map(x=>`<option value="${x.id}">${x.name}${x.district?' · '+x.district:''}</option>`).join('');if(selected)$('locationSelect').value=selected.id}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function populate(list,geo=[]){
+ const ip=list.map(x=>`<option value="${x.id}">${esc(x.name)}${x.district?' · '+esc(x.district):''}</option>`).join('');
+ const gp=geo.length?`<optgroup label="Outras localidades">${geo.map(g=>`<option value="${g.id}">📍 ${esc(g.name)}${g.district?' · '+esc(g.district):''}</option>`).join('')}</optgroup>`:'';
+ const cur=selected&&![...list,...geo].some(x=>String(x.id)===String(selected.id))?`<option value="${selected.id}">📍 ${esc(selected.name)}</option>`:'';
+ $('locationSelect').innerHTML=cur+ip+gp;if(selected)$('locationSelect').value=selected.id}
+// Pesquisa qualquer localidade de Portugal (não só as cidades do IPMA), para usar as coordenadas e altitude exatas.
+async function geocode(q){
+ const r=await json(`${GEO}?name=${encodeURIComponent(q)}&count=10&language=pt&countryCode=PT`);
+ return (r.results||[]).map(g=>({id:'geo:'+g.id,name:g.name,lat:g.latitude,lon:g.longitude,district:g.admin1||'',geo:true}));
+}
 async function selectLocation(loc){
- if(!loc)return;selected=loc;localStorage.setItem('meteoSelected',String(loc.id));$('place').textContent=loc.name;$('locationSelect').value=loc.id;$('updated').textContent='A atualizar…';$('app').classList.add('loading');setError('');
+ if(!loc)return;selected=loc;try{localStorage.setItem('meteoSelectedLoc',JSON.stringify(loc))}catch(e){}
+ $('place').textContent=loc.name;$('updated').textContent='A atualizar…';$('app').classList.add('loading');setError('');
+ if(![...$('locationSelect').options].some(o=>o.value===String(loc.id)))populate(locations);
+ $('locationSelect').value=loc.id;
  $('favBtn').classList.toggle('active',favorites.includes(String(loc.id)));$('favBtn').textContent=favorites.includes(String(loc.id))?'★ Favorito':'☆ Favorito';
+ // Cidade IPMA mais próxima (para previsão oficial, avisos e UV)
+ ipmaNear=loc.geo?nearestIpma(loc):{city:loc,dist:0};
+ const ipId=ipmaNear?.city?.id;
  try{
-  const [om,ip,wa,uv]=await Promise.allSettled([
-   json(`${OM}?latitude=${loc.lat}&longitude=${loc.lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,pressure_msl,wind_speed_10m,wind_gusts_10m&hourly=temperature_2m,precipitation_probability,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,rain_sum,showers_sum,sunrise,sunset,uv_index_max&forecast_days=14&timezone=auto`),
-   json(`${IPMA}/forecast/meteorology/cities/daily/${loc.id}.json`),
+  const [om,ens,ip,wa,uv]=await Promise.allSettled([
+   json(`${OM}?latitude=${loc.lat}&longitude=${loc.lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,pressure_msl,wind_speed_10m,wind_gusts_10m,visibility&hourly=temperature_2m,precipitation,precipitation_probability,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_mean,precipitation_probability_max,sunrise,sunset,uv_index_max&forecast_days=14&timezone=auto`),
+   json(`${OM}?latitude=${loc.lat}&longitude=${loc.lon}&hourly=temperature_2m,precipitation&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&models=${MODELS.join(',')}&forecast_days=14&timezone=auto`),
+   ipId?json(`${IPMA}/forecast/meteorology/cities/daily/${ipId}.json`):Promise.reject(),
    json(`${IPMA}/forecast/warnings/warnings_www.json`),
    json(`${IPMA}/forecast/meteorology/uv/uv.json`)
   ]);
-  forecast=om.status==='fulfilled'?om.value:null;ipmaDaily=ip.status==='fulfilled'?ip.value:null;warnings=wa.status==='fulfilled'?wa.value:[];render(uv.status==='fulfilled'?uv.value:[]);
+  forecast=om.status==='fulfilled'?om.value:null;ensemble=ens.status==='fulfilled'?ens.value:null;ipmaDaily=ip.status==='fulfilled'?ip.value:null;warnings=wa.status==='fulfilled'?wa.value:[];
   if(!forecast)throw new Error('O serviço de previsão complementar não respondeu.');
-  $('updated').textContent='Atualizado '+new Date().toLocaleTimeString('pt-PT',{hour:'2-digit',minute:'2-digit'})+' · Open-Meteo';
+  render(uv.status==='fulfilled'?uv.value:[]);
+  const srcs=[ensemble?'4 modelos':'Open-Meteo',ipmaDaily&&ipmaNear.dist<=IPMA_PROB_KM?'IPMA':null].filter(Boolean).join(' + ');
+  $('updated').textContent='Atualizado '+new Date().toLocaleTimeString('pt-PT',{hour:'2-digit',minute:'2-digit'})+' · '+srcs;
  }catch(e){setError('Alguns dados não estão disponíveis neste momento. Tente novamente mais tarde. '+e.message);$('updated').textContent='Dados indisponíveis';}
  finally{$('app').classList.remove('loading')}
 }
 function render(uvData){
  if(!forecast)return;
  const c=forecast.current||{},d=forecast.daily||{},h=forecast.hourly||{};
+ const eD=ensemble?.daily, eH=ensemble?.hourly;
+ const ipData=ipmaDaily?.data||[], dist=ipmaNear?.dist??Infinity;
+ // Combina, para cada dia: mediana dos modelos + previsão oficial do IPMA (quando a cidade IPMA está perto).
+ const days=(d.time||[]).map((date,i)=>{
+  const ip=ipData.find(x=>x.forecastDate===date);
+  let tmax=blend(eD,'temperature_2m_max',i)??n(d.temperature_2m_max?.[i],NaN);
+  let tmin=blend(eD,'temperature_2m_min',i)??n(d.temperature_2m_min?.[i],NaN);
+  if(ip&&dist<=IPMA_TEMP_KM){const iMax=n(ip.tMax,NaN),iMin=n(ip.tMin,NaN);
+   if(Number.isFinite(iMax))tmax=Number.isFinite(tmax)?(tmax+iMax)/2:iMax;
+   if(Number.isFinite(iMin))tmin=Number.isFinite(tmin)?(tmin+iMin)/2:iMin}
+  let prob=ip&&dist<=IPMA_PROB_KM&&n(ip.precipitaProb,-1)>=0?n(ip.precipitaProb):n(d.precipitation_probability_mean?.[i],n(d.precipitation_probability_max?.[i],NaN));
+  const mm=blend(eD,'precipitation_sum',i)??n(d.precipitation_sum?.[i],0);
+  return {date,tmax,tmin,prob:Number.isFinite(prob)?Math.round(prob):null,mm,code:d.weather_code?.[i],ipma:!!ip&&dist<=IPMA_PROB_KM};
+ });
+ const t0=days[0]||{};
  const [ico,desc]=weather(c.weather_code??d.weather_code?.[0]);
  $('mainIcon').textContent=ico;$('temp').textContent=fmt(c.temperature_2m)+'°';$('condition').textContent=desc;
- $('minmax').textContent=`Máxima ${fmt(d.temperature_2m_max?.[0])}° · Mínima ${fmt(d.temperature_2m_min?.[0])}°`;
- const rainProb=d.precipitation_probability_max?.[0]??'--';
- const rainMm=d.precipitation_sum?.[0]??0;
+ $('minmax').textContent=`Máxima ${fmt(t0.tmax)}° · Mínima ${fmt(t0.tmin)}°`;
+ const rainProb=t0.prob??'--';
+ const rainMm=t0.mm??0;
  $('rain').textContent=rainProb+'%';
- $('rainAmount').textContent=Number(rainMm).toLocaleString('pt-PT',{minimumFractionDigits:1,maximumFractionDigits:1})+' mm';
+ $('rainAmount').textContent=mmLabel(rainMm)+' mm';
  $('rainSummary').textContent=rainMm<=0.1?'Sem chuva significativa prevista':rainMm<2?'Chuva fraca prevista':rainMm<10?'Chuva moderada prevista':'Chuva abundante prevista';
  $('wind').textContent=fmt(c.wind_speed_10m)+' km/h';$('humidity').textContent=fmt(c.relative_humidity_2m)+'%';
- const uv=uvData.find(x=>String(x.globalIdLocal)===String(selected.id)&&x.data===new Date().toISOString().slice(0,10));
- $('uv').textContent=uv?uv.iUv:'--';
+ const uvId=ipmaNear&&ipmaNear.dist<=IPMA_PROB_KM?ipmaNear.city.id:null;
+ const uv=uvId&&uvData.find(x=>String(x.globalIdLocal)===String(uvId)&&x.data===d.time?.[0]);
+ $('uv').textContent=uv?uv.iUv:(Number.isFinite(d.uv_index_max?.[0])?fmt(d.uv_index_max[0]):'--');
  $('feels').textContent=fmt(c.apparent_temperature)+'°';$('pressure').textContent=fmt(c.pressure_msl)+' hPa';$('gust').textContent=fmt(c.wind_gusts_10m)+' km/h';
  $('sunrise').textContent=localTime(d.sunrise?.[0]);$('sunset').textContent=localTime(d.sunset?.[0]);
- $('visibility').textContent='—';
- let now=new Date(), start=0;while(start<h.time?.length&&new Date(h.time[start])<now)start++;
- $('hours').innerHTML=Array.from({length:7},(_,i)=>{let j=Math.min(start+i,(h.time?.length||1)-1);let [ic]=weather(h.weather_code?.[j]);return `<div class="hour"><time>${localTime(h.time?.[j])}</time><div class="ico">${ic}</div><b>${fmt(h.temperature_2m?.[j])}°</b><small>Chuva ${h.precipitation_probability?.[j]??'--'}%</small></div>`}).join('');
- $('days').innerHTML=(d.time||[]).map((day,i)=>{let [ic]=weather(d.weather_code[i]);return `<div class="day"><div class="name">${i===0?'Hoje':dateLabel(day)}</div><div class="ico">${ic}</div><div>${fmt(d.temperature_2m_min[i])}° <span style="color:#8293a1">/</span> <b>${fmt(d.temperature_2m_max[i])}°</b></div><div class="range"><span></span></div><div class="rain">💧 ${Number(d.precipitation_sum?.[i]??0).toLocaleString('pt-PT',{maximumFractionDigits:1})} mm<br>${d.precipitation_probability_max?.[i]??0}%</div></div>`}).join('');
+ $('visibility').textContent=Number.isFinite(c.visibility)?(c.visibility>=10000?'>10 km':mmLabel(c.visibility/1000,0)+' km'):'—';
+ // Começa na hora atual (as horas vêm na hora local do sítio)
+ let now=Date.now(), start=0;while(start<(h.time?.length||0)-1&&toUtcMs(h.time[start])+3600e3<=now)start++;
+ $('hours').innerHTML=Array.from({length:7},(_,i)=>{let j=Math.min(start+i,(h.time?.length||1)-1);let [ic]=weather(h.weather_code?.[j]);
+  const t=blend(eH,'temperature_2m',j)??h.temperature_2m?.[j];const mm=blend(eH,'precipitation',j)??h.precipitation?.[j];
+  return `<div class="hour"><time>${localTime(h.time?.[j])}</time><div class="ico">${ic}</div><b>${fmt(t)}°</b><small>${h.precipitation_probability?.[j]??'--'}%${mm>=0.1?' · '+mmLabel(mm)+' mm':''}</small></div>`}).join('');
+ // Barra de temperatura com posição real dentro do intervalo dos 14 dias
+ const lo=Math.min(...days.map(x=>x.tmin).filter(Number.isFinite)),hi=Math.max(...days.map(x=>x.tmax).filter(Number.isFinite)),span=Math.max(hi-lo,1);
+ $('days').innerHTML=days.map((x,i)=>{let [ic]=weather(x.code);const l=Number.isFinite(x.tmin)?(x.tmin-lo)/span*100:12,r=Number.isFinite(x.tmax)?(hi-x.tmax)/span*100:12;
+  return `<div class="day"><div class="name">${i===0?'Hoje':dateLabel(x.date)}</div><div class="ico">${ic}</div><div>${fmt(x.tmin)}° <span style="color:#8293a1">/</span> <b>${fmt(x.tmax)}°</b></div><div class="range"><span style="left:${l}%;right:${r}%"></span></div><div class="rain" title="${x.ipma?'Probabilidade: IPMA':'Probabilidade: modelos'}">💧 ${mmLabel(x.mm,0)} mm<br>${x.prob??'--'}%</div></div>`}).join('');
  renderWarnings();
 }
 function renderWarnings(){
- const active=(warnings||[]).filter(w=>selected.area && String(w.idAreaAviso||'').toUpperCase()===String(selected.area).toUpperCase());
- // IPMA warnings are area-coded; match by district/area where possible, otherwise show active national alerts with their area.
- const relevant=active.length?active:(selected.area ? [] : (warnings||[]).filter(w=>['yellow','orange','red'].includes(w.awarenessLevelID))); 
+ const area=selected.area||ipmaNear?.city?.area||'';
+ const active=(warnings||[]).filter(w=>area && String(w.idAreaAviso||'').toUpperCase()===String(area).toUpperCase() && ['yellow','orange','red'].includes(w.awarenessLevelID));
+ // Avisos do IPMA são por área (distrito); sem área conhecida mostra os avisos ativos do país.
+ const relevant=active.length?active:(area ? [] : (warnings||[]).filter(w=>['yellow','orange','red'].includes(w.awarenessLevelID)));
  if(!relevant.length){$('alerts').innerHTML='<div class="sub">Sem avisos ativos apresentados pelo IPMA para a área selecionada.</div>';return}
  $('alerts').innerHTML=relevant.slice(0,8).map(w=>{let lev=w.awarenessLevelID||'yellow';return `<div class="alert ${lev}"><span class="dot"></span><div><b>${w.awarenessTypeName||'Aviso meteorológico'} · ${lev==='red'?'Vermelho':lev==='orange'?'Laranja':'Amarelo'}</b><div class="sub">${w.idAreaAviso||'Portugal'} · ${w.startTime?new Date(w.startTime).toLocaleString('pt-PT'):''} – ${w.endTime?new Date(w.endTime).toLocaleString('pt-PT'):''}</div></div></div>`}).join('');
 }
-$('locationSelect').addEventListener('change',e=>selectLocation(locations.find(x=>String(x.id)===e.target.value)));
-$('search').addEventListener('input',e=>{let q=e.target.value.trim().toLocaleLowerCase('pt');let filtered=locations.filter(x=>x.name.toLocaleLowerCase('pt').includes(q)||x.district.toLocaleLowerCase('pt').includes(q));populate(filtered.slice(0,100));});
-$('search').addEventListener('change',()=>{let x=locations.find(x=>x.name.toLocaleLowerCase('pt')===$('search').value.trim().toLocaleLowerCase('pt'));if(x)selectLocation(x)});
+$('locationSelect').addEventListener('change',e=>{const v=e.target.value;selectLocation(locations.find(x=>String(x.id)===v)||geoResults[v]||(selected&&String(selected.id)===v?selected:null))});
+let searchTimer=null,searchSeq=0;
+function filterIpma(q){return locations.filter(x=>x.name.toLocaleLowerCase('pt').includes(q)||x.district.toLocaleLowerCase('pt').includes(q))}
+$('search').addEventListener('input',e=>{
+ const q=e.target.value.trim().toLocaleLowerCase('pt');const filtered=filterIpma(q).slice(0,100);populate(filtered);
+ clearTimeout(searchTimer);if(q.length<3)return;
+ const seq=++searchSeq;
+ searchTimer=setTimeout(async()=>{try{const g=await geocode(e.target.value.trim());if(seq!==searchSeq)return;g.forEach(x=>geoResults[x.id]=x);populate(filtered,g)}catch(err){}},350);
+});
+$('search').addEventListener('change',async()=>{
+ const q=$('search').value.trim();if(!q)return;const ql=q.toLocaleLowerCase('pt');
+ let x=locations.find(x=>x.name.toLocaleLowerCase('pt')===ql);
+ if(!x){try{const g=await geocode(q);g.forEach(r=>geoResults[r.id]=r);x=g[0];if(g.length)populate(filterIpma(ql).slice(0,100),g)}catch(e){}}
+ if(x)selectLocation(x);else setError('Localidade não encontrada: '+esc(q));
+});
 $('favBtn').addEventListener('click',()=>{if(!selected)return;let id=String(selected.id);favorites=favorites.includes(id)?favorites.filter(x=>x!==id):[...favorites,id];localStorage.setItem('meteoFavs',JSON.stringify(favorites));$('favBtn').classList.toggle('active',favorites.includes(id));$('favBtn').textContent=favorites.includes(id)?'★ Favorito':'☆ Favorito'});
 init();
 </script>
