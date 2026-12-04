@@ -5,6 +5,12 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#102b46">
 <title>Meteo - Pingas</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Meteo">
 <style>
 :root{--navy:#102b46;--blue:#1d4e78;--sky:#eaf3fa;--ink:#172b3d;--muted:#6b7d8d;--line:#e3ebf1;--white:#fff;--gold:#f4bd55;--red:#c74343;--orange:#dc842e;--green:#39865e;--shadow:0 12px 35px rgba(16,43,70,.09)}
 *{box-sizing:border-box}body{margin:0;background:#f3f7fa;color:var(--ink);font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -227,4 +233,5 @@ $('search').addEventListener('change',async()=>{
 $('favBtn').addEventListener('click',()=>{if(!selected)return;let id=String(selected.id);favorites=favorites.includes(id)?favorites.filter(x=>x!==id):[...favorites,id];localStorage.setItem('meteoFavs',JSON.stringify(favorites));$('favBtn').classList.toggle('active',favorites.includes(id));$('favBtn').textContent=favorites.includes(id)?'★ Favorito':'☆ Favorito'});
 init();
 </script>
+<script>if('serviceWorker' in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));</script>
 </body></html>
